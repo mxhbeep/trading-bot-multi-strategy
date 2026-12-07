@@ -1174,6 +1174,9 @@ def process_webhook(data):
                 m['st_context_15m'] = parsed_ctx
                 m['st_context_15m_ts'] = now_ts
             elif tf == '30m':
+                if parsed_ctx != m.get('st_context_30m'):
+                    m['swing_ctx30m_zone_start_ts'] = now_ts
+                    m['swing_rci30m_confirm_dir'] = None
                 m['st_context_30m'] = parsed_ctx
                 m['st_context_30m_ts'] = now_ts
             elif tf == '1h':
@@ -1781,7 +1784,7 @@ def fetch_ohlcv_okx(symbol, timeframe, limit=250):
     try:
         cfg = get_symbol_config(symbol)
         inst_id = cfg.get('okx_inst_id') or symbol.replace('/', '-')
-        tf_map = {'5m': '5m', '10m': '10m', '15m': '15m', '30m': '30m', '1h': '1H', '2h': '2H', '3h': '3H', '4h': '4H', '6h': '6H', '12h': '12H', '1d': '1D'}
+        tf_map = {'3m': '3m', '5m': '5m', '10m': '10m', '15m': '15m', '30m': '30m', '1h': '1H', '2h': '2H', '3h': '3H', '4h': '4H', '6h': '6H', '12h': '12H', '1d': '1D'}
         bar = tf_map.get(timeframe, timeframe.upper())
         url = f'https://www.okx.com/api/v5/market/candles?instId={inst_id}&bar={bar}&limit={min(limit, 300)}'
         resp = requests.get(url, timeout=10)
@@ -2325,6 +2328,10 @@ def update_okx_rci_30m(symbol):
         if extreme_entry_dir:
             m['rci_30m_extreme_entry_dir'] = extreme_entry_dir
             m['rci_30m_extreme_entry_ts'] = now_ts
+            if (m.get('st_context_30m') == extreme_entry_dir
+                    and m.get('swing_ctx30m_zone_start_ts')
+                    and now_ts > m['swing_ctx30m_zone_start_ts']):
+                m['swing_rci30m_confirm_dir'] = extreme_entry_dir
         persist_runtime_state()
     logger.info(f"[RCI OKX 30m] {symbol} 10={rci_values.get(10)} 30={rci_values.get(30)} 50={rci_values.get(50)} zone={direction or 'chop'}")
     relay_rci_to_scalp(symbol, '30m', rci_values, direction, is_chop, False, price=price)
@@ -2483,7 +2490,7 @@ def update_okx_rci_quality(symbol, tf, timeframe_minutes):
             )
 
 
-def relay_bias_to_scalp(symbol, value, tf):
+def relay_bias_to_scalp(symbol, value, tf, price=None):
     """Relaie un Bias interne vers le scalpbot."""
     if not CONFIG.get('ENABLE_SCALP_RELAY', False):
         return
@@ -2499,6 +2506,8 @@ def relay_bias_to_scalp(symbol, value, tf):
         'type': 'bias',
         'value': value if value in ('buy', 'sell') else 'neutral',
     }
+    if price is not None:
+        relay_payload['price'] = price
     try:
         try:
             resp = requests.post(f"{scalp_url}/webhook", json=relay_payload, timeout=6)
@@ -3161,6 +3170,8 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
             and _rci_extreme_quality(m, '12h', exp)[2]
             and _rci_extreme_quality(m, '4h', exp)[2]
             and _st_context_condition(m, '30m', exp)[2]
+            and m.get('swing_rci30m_confirm_dir') == exp
+            and _rci_extreme_quality(m, '30m', exp)[2]
         )
 
     with STATE_LOCK:
@@ -3189,7 +3200,7 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
             "--------------------\n"
             f"Direction: {direction}\n"
             f"Price: ${format_price(price)}\n"
-            "[OK] ZALT 1D, RCI 12H et RCI 4H extremes, ST Context 30m alignes\n"
+            "[OK] ZALT 1D, RCI 12H et 4H extremes, ST Context 30m puis nouveau franchissement RCI 30m extreme\n"
             + (f"[QUALITE] RCI court 1D extreme favorable: {rci1d:.1f}\n" if rci1d_quality else "")
             +
             "[ATTENTE] Prochaine nouvelle zone ST Context 5m alignee"
@@ -3218,7 +3229,7 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
         return False
     direction = 'LONG' if exp == 'buy' else 'SHORT'
     details = [
-        '[OK] ZALT 1D, RCI 12H et RCI 4H extremes, ST Context 30m alignes',
+        '[OK] ZALT 1D, RCI 12H et 4H extremes, ST Context 30m puis nouveau franchissement RCI 30m extreme',
         '[TRIGGER] Nouvelle zone ST Context 5m alignee',
     ]
     if rci1d_quality:
@@ -3247,6 +3258,8 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
         position_valid = (
             _zalt_condition(m, '12h', exp)[2]
             and _st_context_condition(m, '30m', exp)[2]
+            and m.get('swing_rci30m_confirm_dir') == exp
+            and _rci_extreme_quality(m, '30m', exp)[2]
             and _rci_extreme_quality(m, '4h', exp)[2]
             and not _rci_extreme_quality(m, '12h', 'sell' if exp == 'buy' else 'buy')[2]
         )
@@ -3274,7 +3287,11 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             f"[ATTENTION] RCI court 12H du mauvais cote de zero: {rci12h:.1f} (non bloquant)"
             if rci12h_warning else None
         )
-        armed = bool(zalt12h_ok and ctx30m_ok and rci4h_ok and not rci12h_opposite)
+        rci30m_ok = bool(
+            m.get('swing_rci30m_confirm_dir') == exp_ctx
+            and _rci_extreme_quality(m, '30m', exp_ctx)[2]
+        )
+        armed = bool(zalt12h_ok and ctx30m_ok and rci30m_ok and rci4h_ok and not rci12h_opposite)
         swing_quality_ok = bool(ctx4h_ok or ctx1h_ok)
         swing_quality_signature = '+'.join(
             name for name, enabled in (('ctx4h', ctx4h_ok), ('ctx1h', ctx1h_ok)) if enabled
@@ -3641,6 +3658,7 @@ def update_okx_rci_5m_for_scalp(symbol):
         return
     direction, is_chop = classify_rci_zone(rci_values[30], rci_values[50])
     price = float(df['close'].iloc[-1])
+    bias5m = calc_bias_okx(df, ema_len=21, sma_len=55)
     with STATE_LOCK:
         init_symbol_states(symbol)
         m = MOMENTUM_STATE[symbol]
@@ -3653,6 +3671,36 @@ def update_okx_rci_5m_for_scalp(symbol):
         persist_runtime_state()
     logger.info(f"[RCI OKX 5m] {symbol} 10={rci_values[10]} 30={rci_values[30]} 50={rci_values[50]}")
     relay_rci_to_scalp(symbol, '5m', rci_values, direction, is_chop, False, price=price)
+    relay_bias_to_scalp(symbol, bias5m, '5m', price=price)
+
+
+def update_okx_rci_3m_for_scalp_flash(symbol):
+    """RCI court 3m sur la derniere bougie OKX confirmee."""
+    df = keep_confirmed_candles(fetch_ohlcv_okx(symbol, '3m', limit=100), 3)
+    rci_values = calc_rci_multi(df, lengths=(10,))
+    if rci_values[10] is None:
+        logger.warning(f"[RCI OKX 3m] {symbol}: donnees insuffisantes")
+        return
+    relay_rci_to_scalp(
+        symbol, '3m', rci_values, None, False, False,
+        price=float(df['close'].iloc[-1]),
+    )
+
+
+def scalp_flash_3m_scheduler():
+    """Relais RCI 3m apres chaque cloture de bougie."""
+    time.sleep(20)
+    while True:
+        for symbol in sorted(SCALP_SYMBOLS):
+            try:
+                update_okx_rci_3m_for_scalp_flash(symbol)
+            except Exception as exc:
+                logger.error(f"[SCALP FLASH 3m] {symbol}: {exc}")
+            time.sleep(0.3)
+        now = datetime.now(timezone.utc)
+        minutes_to_next = 3 - (now.minute % 3)
+        next_3m = (now + timedelta(minutes=minutes_to_next)).replace(second=10, microsecond=0)
+        time.sleep(max(30, (next_3m - now).total_seconds()))
 
 
 def update_okx_btc_scalp_15m(symbol):
@@ -3760,6 +3808,7 @@ def startup():
 
         scalp_5m_thread = threading.Thread(target=scalp_zalt_5m_scheduler, daemon=True)
         scalp_5m_thread.start()
+        threading.Thread(target=scalp_flash_3m_scheduler, daemon=True).start()
 
         signal_watchdog_thread = threading.Thread(target=tv_signal_watchdog, daemon=True)
         signal_watchdog_thread.start()

@@ -3244,7 +3244,7 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
 
 
 def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, event_id=None, source='state_refresh'):
-    """SWING: PREP ZALT 12H + CTX 30m + RCI 4H; veto RCI 12H oppose."""
+    """SWING: PREP ZALT 12H + Bias 4H + CTX 30m + RCI 4H; veto RCI 12H oppose."""
     if not CONFIG.get('ENABLE_SWING', False) or not is_trade_symbol(symbol):
         return False
     init_symbol_states(symbol)
@@ -3257,6 +3257,7 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
         exp = _trade_direction_to_ctx(pos.get('direction'))
         position_valid = (
             _zalt_condition(m, '12h', exp)[2]
+            and _bias_condition(m, '4h', exp)[2]
             and _st_context_condition(m, '30m', exp)[2]
             and m.get('swing_rci30m_confirm_dir') == exp
             and _rci_extreme_quality(m, '30m', exp)[2]
@@ -3274,6 +3275,7 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
         ctx30m, ctx30m_fresh, ctx30m_ok = _st_context_condition(m, '30m', exp_ctx)
         ctx5m, ctx5m_fresh, ctx5m_ok = _st_context_condition(m, '5m', exp_ctx)
         zalt12h, zalt12h_fresh, zalt12h_ok = _zalt_condition(m, '12h', exp_ctx)
+        bias4h, bias4h_fresh, bias4h_ok = _bias_condition(m, '4h', exp_ctx)
         rci4h, rci4h_fresh, rci4h_ok = _rci_extreme_quality(m, '4h', exp_ctx)
         ctx4h, ctx4h_fresh, ctx4h_ok = _st_context_condition(m, '4h', exp_ctx)
         rci12h, rci12h_fresh, rci12h_ok = _rci_extreme_quality(m, '12h', exp_ctx)
@@ -3291,7 +3293,7 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             m.get('swing_rci30m_confirm_dir') == exp_ctx
             and _rci_extreme_quality(m, '30m', exp_ctx)[2]
         )
-        armed = bool(zalt12h_ok and ctx30m_ok and rci30m_ok and rci4h_ok and not rci12h_opposite)
+        armed = bool(zalt12h_ok and bias4h_ok and ctx30m_ok and rci30m_ok and rci4h_ok and not rci12h_opposite)
         swing_quality_ok = bool(ctx4h_ok or ctx1h_ok)
         swing_quality_signature = '+'.join(
             name for name, enabled in (('ctx4h', ctx4h_ok), ('ctx1h', ctx1h_ok)) if enabled
@@ -3361,6 +3363,7 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
                 f"Direction: {direction}\n"
                 f"Price: ${format_price(price)}\n"
                 f"[OK] ZALT 12H: {_ctx_label(zalt12h)}\n"
+                f"[OK] Bias 4H: {_ctx_label(bias4h)}\n"
                 f"[OK] ST Context 30m: {_ctx_label(ctx30m)}\n"
                 f"{rci_filter_line}\n"
                 "[ATTENTE] Nouvelle zone ST Context 5m alignee"
@@ -3380,6 +3383,7 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
                 f"Direction: {direction}\n"
                 f"Price: ${format_price(price)}\n"
                 f"[OK] ZALT 12H: {_ctx_label(zalt12h)}\n"
+                f"[OK] Bias 4H: {_ctx_label(bias4h)}\n"
                 f"[OK] ST Context 30m: {_ctx_label(ctx30m)}\n"
                 f"{rci_filter_line}\n"
                 + "\n".join(quality_lines) + "\n"
@@ -3398,6 +3402,7 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             f"ctx30m={ctx30m}/{exp_ctx} fresh={ctx30m_fresh} ok={ctx30m_ok} "
             f"ctx5m={ctx5m}/{exp_ctx} fresh={ctx5m_fresh} ok={ctx5m_ok} "
             f"zalt12h={zalt12h}/{exp_ctx} fresh={zalt12h_fresh} ok={zalt12h_ok} "
+            f"bias4h={bias4h}/{exp_ctx} fresh={bias4h_fresh} ok={bias4h_ok} "
             f"rci4h={rci4h} fresh={rci4h_fresh} ok={rci4h_ok} "
             f"ctx4h={ctx4h}/{exp_ctx} fresh={ctx4h_fresh} ok={ctx4h_ok} "
             f"rci12h={rci12h} fresh={rci12h_fresh} ok={rci12h_ok} "
@@ -3410,6 +3415,7 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             detail_lines = [
                 "[OK] Entree SWING",
                 f"[OK] ZALT 12H: {_ctx_label(zalt12h)}",
+                f"[OK] Bias 4H: {_ctx_label(bias4h)}",
                 f"[OK] ST Context 30m: {_ctx_label(ctx30m)}",
                 rci_filter_line,
                 f"[TRIGGER] Nouvelle zone ST Context 5m: {_ctx_label(ctx5m)}",

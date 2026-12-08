@@ -3693,6 +3693,38 @@ def update_okx_rci_3m_for_scalp_flash(symbol):
     )
 
 
+def update_okx_zalt_3m_for_scalp(symbol):
+    if symbol not in SCALP_SYMBOLS or not CONFIG.get('ENABLE_SCALP_RELAY', False):
+        return
+    df = keep_confirmed_candles(fetch_ohlcv_okx(symbol, '3m', limit=200), 3)
+    payload = calc_zalt_from_ohlcv(df, length=34, mult=1.2)
+    if not payload:
+        return
+    direction = payload['trend']
+    with STATE_LOCK:
+        init_symbol_states(symbol)
+        m = MOMENTUM_STATE[symbol]
+        previous = m.get('scalp_zalt_3m')
+        m['scalp_zalt_3m'] = direction
+        persist_runtime_state()
+    scalp_url = normalize_base_url(os.environ.get('SCALP_BOT_URL', ''))
+    if not scalp_url or direction not in ('buy', 'sell'):
+        return
+    relay = {
+        'symbol': symbol, 'strategy': 'scalp', 'tf': '3m', 'type': 'zalt',
+        'value': direction, 'price': payload['close'],
+        'event_id': f"okx_zalt_3m_{symbol}_{int(time.time())}",
+    }
+    if previous in ('buy', 'sell') and previous != direction and payload['flip']:
+        relay['signal'] = 'trend_flip'
+    try:
+        response = requests.post(f"{scalp_url}/webhook", json=relay, timeout=6)
+        if not 200 <= response.status_code < 300:
+            logger.warning(f"[RELAY OKX ZALT 3m] HTTP {response.status_code}: {response.text[:200]}")
+    except Exception as exc:
+        logger.warning(f"[RELAY OKX ZALT 3m] {symbol}: {exc}")
+
+
 def scalp_flash_3m_scheduler():
     """Relais RCI 3m apres chaque cloture de bougie."""
     time.sleep(20)
@@ -3702,6 +3734,10 @@ def scalp_flash_3m_scheduler():
                 update_okx_rci_3m_for_scalp_flash(symbol)
             except Exception as exc:
                 logger.error(f"[SCALP FLASH 3m] {symbol}: {exc}")
+            try:
+                update_okx_zalt_3m_for_scalp(symbol)
+            except Exception as exc:
+                logger.error(f"[SCALP ZALT 3m] {symbol}: {exc}")
             time.sleep(0.3)
         now = datetime.now(timezone.utc)
         minutes_to_next = 3 - (now.minute % 3)

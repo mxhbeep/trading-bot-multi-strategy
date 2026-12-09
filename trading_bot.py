@@ -698,7 +698,8 @@ def send_start_notification():
         "ZALT 12H: TradingView prioritaire; OKX reprend apres 18H sans webhook\n"
         "SWING CONFIRMATION: Bias 4H, CTX 4H ou RCI 12H extreme favorable\n"
         "SWING ENTREE: nouvelle zone CTX 5m; RCI 12H = qualite\n"
-        "SWING B: ZALT 1D + RCI 12H et 2H extremes + CTX 30m; entree nouvelle zone CTX 5m\n"
+        "SWING A: ZALT 12H + CTX 1H + RCI 1H extreme + LT 1H non aligne; entree CTX 5m\n"
+        "SWING B: Bias 12H + RCI 4H extreme + RCI 12H bon cote + CTX 30m; entree CTX 5m\n"
         "PULSE PREP: Bias 1D + RCI 12H ou 1D extreme\n"
         "PULSE ENTREE: CTX 30m/5m alignes; RCI 1D extreme ou CTX 4H = qualite\n"
         "REVERSAL: en pause\n"
@@ -998,6 +999,7 @@ def normalize_alert_type(alert_type_raw):
         'ema_200': 'ema200', 'ema': 'ema200',
         'super_trend': 'supertrend', 'st': 'supertrend',
         'stcontext': 'st_context',
+        'stcontextlt': 'st_context_lt',
         'zerolagtrendsignal': 'zalt',
         'zerolagtrendsignals': 'zalt',
         'zero_lag_trend_signal': 'zalt',
@@ -1056,6 +1058,7 @@ def init_symbol_states(symbol):
             'st_context_1m': None, 'st_context_1m_ts': None,
             'st_context_5m': None, 'st_context_5m_ts': None,
             'st_context_1h': None, 'st_context_1h_ts': None,  # Etat historique
+            'st_context_lt_1h': None, 'st_context_lt_1h_ts': None,
             'st_context_2h': None, 'st_context_2h_ts': None,
             'st_context_4h': None, 'st_context_4h_ts': None,  # Daily / Pulse confluence forte
             'st_context_2d': None, 'st_context_2d_ts': None,  # Etat historique
@@ -1199,6 +1202,10 @@ def process_webhook(data):
                 m['st_context_12h'] = parsed_ctx
                 m['st_context_12h_ts'] = now_ts
 
+        if alert_type == 'st_context_lt' and tf == '1h':
+            m['st_context_lt_1h'] = parse_st_context_value(val)
+            m['st_context_lt_1h_ts'] = now_ts
+
         if alert_type == 'bias' and tf in ('30m', '2h', '4h', '12h', '1d', '2d'):
             parsed_bias = parse_bias_value(val)
             m[f'bias_{tf}'] = parsed_bias
@@ -1315,9 +1322,9 @@ def process_webhook(data):
         # DAILY A : PREP Bias 2D + CTX 4H, puis gestion manuelle.
         # DAILY B : PREP ZALT 2D + CTX 4H, puis entree CTX 30m.
         # RCI 1D / 12H : bonus qualite non bloquants.
-        # SWING : PREP ZALT 12H + CTX 30m + RCI 4H extreme.
-        #         CTX 4H ou CTX 1H aligne donne le niveau qualite.
-        #         Entree sur nouvelle zone CTX 5m alignee.
+        # SWING A : ZALT 12H + CTX 1H + RCI 1H extreme; LT 1H non aligne.
+        # SWING B : Bias 12H + RCI 4H extreme + RCI 12H bon cote + CTX 30m.
+        # Entree sur nouvelle zone CTX 5m alignee.
         # PULSE : PREP Bias 1D + RCI 12H ou 1D; entree CTX 30m/5m.
         # REVERSAL : PREP CTX 1D + CTX 4H + RCI 4H/1D; entree sur nouveau CTX 1H.
         # RCI CONTEXT : PREP RCI 1D + CTX 4H + RCI 1H; entree sur nouveau CTX 1H.
@@ -1335,7 +1342,8 @@ def process_webhook(data):
             )
 
         if CONFIG.get('ENABLE_SWING', False) and is_trade_symbol(symbol) and (
-            alert_type == 'st_context' and tf in ('5m', '30m', '1h', '4h')
+            (alert_type == 'st_context' and tf in ('5m', '30m', '1h', '4h'))
+            or (alert_type == 'st_context_lt' and tf == '1h')
         ):
             evaluate_swing(
                 symbol,
@@ -2809,6 +2817,22 @@ def _st_context_condition(m, tf, exp_ctx):
     return value, fresh, bool(fresh and value == exp_ctx)
 
 
+def _swing_lt_1h_ok(m, exp_ctx):
+    value, fresh = _state_signal(m, 'st_context_lt_1h', 3 * 3600)
+    return bool(fresh and value != exp_ctx)
+
+
+def _swing_rci_12h_side_ok(m, exp_ctx):
+    value = m.get('rci_12h_10')
+    if not is_signal_fresh(m.get('rci_12h_ts'), 24 * 3600):
+        return False
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return False
+    return value < 0 if exp_ctx == 'buy' else value > 0
+
+
 def _st_context_veto(m, tf, exp_ctx):
     """Veto seulement si le contexte est OPPOSE et frais. Neutre/None/perime = on passe (pas de veto)."""
     max_age = {'15m': 45 * 60, '30m': 90 * 60, '2h': 6 * 3600, '4h': 12 * 3600, '12h': 24 * 3600, '2d': 5 * 24 * 3600}.get(tf, 0)
@@ -3167,12 +3191,10 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
 
     def aligned(exp):
         return (
-            _zalt_condition(m, '1d', exp)[2]
-            and _rci_extreme_quality(m, '12h', exp)[2]
+            _bias_condition(m, '12h', exp)[2]
+            and _swing_rci_12h_side_ok(m, exp)
             and _rci_extreme_quality(m, '4h', exp)[2]
             and _st_context_condition(m, '30m', exp)[2]
-            and m.get('swing_rci30m_confirm_dir') == exp
-            and _rci_extreme_quality(m, '30m', exp)[2]
         )
 
     with STATE_LOCK:
@@ -3182,27 +3204,33 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
         _refresh_logical_position(symbol, strategy, aligned(exp), 3600, 'confluence Swing B absente')
         return False
     ready_dir = next((exp for exp in ('buy', 'sell') if aligned(exp)), None)
-    rci1d, _, rci1d_quality = _rci_extreme_quality(m, '1d', ready_dir) if ready_dir else (None, False, False)
+    rci12h, _, rci12h_quality = _rci_extreme_quality(m, '12h', ready_dir) if ready_dir else (None, False, False)
+    zalt12h_quality = _zalt_condition(m, '12h', ready_dir)[2] if ready_dir else False
+    quality = bool(rci12h_quality or zalt12h_quality)
+    quality_signature = (rci12h_quality, zalt12h_quality) if ready_dir else None
     with STATE_LOCK:
-        previous_dir = m.get('swing_b_prep_dir')
-        previous_quality_dir = m.get('swing_b_quality_dir')
+        previous_dir = m.get('swing_b_v2_prep_dir')
+        previous_quality_dir = m.get('swing_b_v2_quality_dir')
+        previous_quality_signature = m.get('swing_b_v2_quality_signature')
         if ready_dir != previous_dir:
-            m['swing_b_prep_dir'] = ready_dir
-            m['swing_b_prep_ts'] = time.time() if ready_dir else None
-        quality_dir = ready_dir if rci1d_quality else None
+            m['swing_b_v2_prep_dir'] = ready_dir
+            m['swing_b_v2_prep_ts'] = time.time() if ready_dir else None
+        quality_dir = ready_dir if quality else None
         if quality_dir != previous_quality_dir:
-            m['swing_b_quality_dir'] = quality_dir
-    if ready_dir != previous_dir or quality_dir != previous_quality_dir:
+            m['swing_b_v2_quality_dir'] = quality_dir
+        m['swing_b_v2_quality_signature'] = quality_signature
+    if ready_dir != previous_dir or quality_dir != previous_quality_dir or quality_signature != previous_quality_signature:
         persist_runtime_state()
     if ready_dir and ready_dir != previous_dir:
         direction = 'LONG' if ready_dir == 'buy' else 'SHORT'
         prep_message = (
-            f"<b>[PREP SWING B{' - QUALITE' if rci1d_quality else ''}]</b> {symbol}\n"
+            f"<b>[PREP SWING B{' - QUALITE' if quality else ''}]</b> {symbol}\n"
             "--------------------\n"
             f"Direction: {direction}\n"
             f"Price: ${format_price(price)}\n"
-            "[OK] ZALT 1D, RCI 12H et 4H extremes, ST Context 30m puis nouveau franchissement RCI 30m extreme\n"
-            + (f"[QUALITE] RCI court 1D extreme favorable: {rci1d:.1f}\n" if rci1d_quality else "")
+            "[OK] Bias 12H, RCI 4H extreme, RCI 12H du bon cote de zero, ST Context 30m\n"
+            + (f"[QUALITE] RCI court 12H extreme favorable: {rci12h:.1f}\n" if rci12h_quality else "")
+            + ("[QUALITE] ZALT 12H aligne\n" if zalt12h_quality else "")
             +
             "[ATTENTE] Prochaine nouvelle zone ST Context 5m alignee"
         )
@@ -3211,13 +3239,15 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
             priority=5, tags=[], telegram=True, ntfy=True,
             telegram_channel='telegram_alerts',
         )
-    elif ready_dir and rci1d_quality and previous_quality_dir != ready_dir:
+    elif ready_dir and quality and quality_signature != previous_quality_signature:
         direction = 'LONG' if ready_dir == 'buy' else 'SHORT'
         quality_message = (
             f"<b>[QUALITE SWING B]</b> {symbol}\n"
             "--------------------\n"
             f"Direction: {direction}\n"
-            f"[QUALITE] RCI court 1D extreme favorable: {rci1d:.1f}\n"
+            + (f"[QUALITE] RCI court 12H extreme favorable: {rci12h:.1f}\n" if rci12h_quality else "")
+            + ("[QUALITE] ZALT 12H aligne\n" if zalt12h_quality else "")
+            +
             "[ATTENTE] Prochaine nouvelle zone ST Context 5m alignee"
         )
         send_notification(
@@ -3230,22 +3260,24 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
         return False
     direction = 'LONG' if exp == 'buy' else 'SHORT'
     details = [
-        '[OK] ZALT 1D, RCI 12H et 4H extremes, ST Context 30m puis nouveau franchissement RCI 30m extreme',
+        '[OK] Bias 12H, RCI 4H extreme, RCI 12H du bon cote de zero, ST Context 30m',
         '[TRIGGER] Nouvelle zone ST Context 5m alignee',
     ]
-    if rci1d_quality:
-        details.append(f'[QUALITE] RCI court 1D extreme favorable: {rci1d:.1f}')
+    if rci12h_quality:
+        details.append(f'[QUALITE] RCI court 12H extreme favorable: {rci12h:.1f}')
+    if zalt12h_quality:
+        details.append('[QUALITE] ZALT 12H aligne')
     return _open_strategy_entry(
-        symbol, strategy, direction, 'swing_zalt1d_rci12h_rci4h_ctx30m_ctx5m',
+        symbol, strategy, direction, 'swing_bias12h_rci4h_ctx30m_ctx5m',
         event_id, price, exchange_name,
         details,
         cooldown=14400,
-        quality=rci1d_quality,
+        quality=quality,
     )
 
 
 def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, event_id=None, source='state_refresh'):
-    """SWING: PREP ZALT 12H + Bias 4H + CTX 30m + RCI 4H; veto RCI 12H oppose."""
+    """SWING A: PREP ZALT 12H + CTX 1H + RCI 1H extreme; LT 1H non aligne."""
     if not CONFIG.get('ENABLE_SWING', False) or not is_trade_symbol(symbol):
         return False
     init_symbol_states(symbol)
@@ -3258,12 +3290,9 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
         exp = _trade_direction_to_ctx(pos.get('direction'))
         position_valid = (
             _zalt_condition(m, '12h', exp)[2]
-            and _bias_condition(m, '4h', exp)[2]
-            and _st_context_condition(m, '30m', exp)[2]
-            and m.get('swing_rci30m_confirm_dir') == exp
-            and _rci_extreme_quality(m, '30m', exp)[2]
-            and _rci_extreme_quality(m, '4h', exp)[2]
-            and not _rci_extreme_quality(m, '12h', 'sell' if exp == 'buy' else 'buy')[2]
+            and _st_context_condition(m, '1h', exp)[2]
+            and _rci_extreme_quality(m, '1h', exp)[2]
+            and _swing_lt_1h_ok(m, exp)
         )
         _refresh_logical_position(symbol, 'SWING', position_valid, 3600, 'confluence Swing absente')
 
@@ -3276,7 +3305,9 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
         ctx30m, ctx30m_fresh, ctx30m_ok = _st_context_condition(m, '30m', exp_ctx)
         ctx5m, ctx5m_fresh, ctx5m_ok = _st_context_condition(m, '5m', exp_ctx)
         zalt12h, zalt12h_fresh, zalt12h_ok = _zalt_condition(m, '12h', exp_ctx)
-        bias4h, bias4h_fresh, bias4h_ok = _bias_condition(m, '4h', exp_ctx)
+        lt1h, lt1h_fresh = _state_signal(m, 'st_context_lt_1h', 3 * 3600)
+        lt1h_ok = bool(lt1h_fresh and lt1h != exp_ctx)
+        rci1h, rci1h_fresh, rci1h_ok = _rci_extreme_quality(m, '1h', exp_ctx)
         rci4h, rci4h_fresh, rci4h_ok = _rci_extreme_quality(m, '4h', exp_ctx)
         ctx4h, ctx4h_fresh, ctx4h_ok = _st_context_condition(m, '4h', exp_ctx)
         rci12h, rci12h_fresh, rci12h_ok = _rci_extreme_quality(m, '12h', exp_ctx)
@@ -3294,23 +3325,21 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             m.get('swing_rci30m_confirm_dir') == exp_ctx
             and _rci_extreme_quality(m, '30m', exp_ctx)[2]
         )
-        armed = bool(zalt12h_ok and bias4h_ok and ctx30m_ok and rci30m_ok and rci4h_ok and not rci12h_opposite)
-        swing_quality_ok = bool(ctx4h_ok or ctx1h_ok)
+        armed = bool(zalt12h_ok and ctx1h_ok and rci1h_ok and lt1h_ok)
+        swing_quality_ok = bool(ctx4h_ok)
         swing_quality_signature = '+'.join(
-            name for name, enabled in (('ctx4h', ctx4h_ok), ('ctx1h', ctx1h_ok)) if enabled
+            name for name, enabled in (('ctx4h', ctx4h_ok),) if enabled
         )
 
         quality_lines = []
         if ctx4h_ok:
             quality_lines.append(f"[QUALITE] ST Context 4H aligne: {_ctx_label(ctx4h)}")
-        if ctx1h_ok:
-            quality_lines.append(f"[QUALITE] ST Context 1H aligne: {_ctx_label(ctx1h)}")
         if rci12h_warning_line:
             quality_lines.append(rci12h_warning_line)
 
-        rci_filter_line = f"[OK] RCI court 4H extreme favorable: {rci4h:.1f}" if rci4h_ok else "[BLOQUE] RCI court 4H extreme favorable requis"
+        rci_filter_line = f"[OK] RCI court 1H extreme favorable: {rci1h:.1f}" if rci1h_ok else "[BLOQUE] RCI court 1H extreme favorable requis"
 
-        swing_route_version = 'telegram_alerts_v2'
+        swing_route_version = 'telegram_alerts_v3'
         with STATE_LOCK:
             prep_dir = m.get('swing_prep_dir')
             quality_dir = m.get('swing_quality_dir')
@@ -3364,8 +3393,8 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
                 f"Direction: {direction}\n"
                 f"Price: ${format_price(price)}\n"
                 f"[OK] ZALT 12H: {_ctx_label(zalt12h)}\n"
-                f"[OK] Bias 4H: {_ctx_label(bias4h)}\n"
-                f"[OK] ST Context 30m: {_ctx_label(ctx30m)}\n"
+                f"[OK] ST Context 1H: {_ctx_label(ctx1h)}\n"
+                f"[OK] ST Context LT 1H non aligne: {_ctx_label(lt1h)}\n"
                 f"{rci_filter_line}\n"
                 "[ATTENTE] Nouvelle zone ST Context 5m alignee"
                 f"{prep_quality_lines}"
@@ -3384,8 +3413,8 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
                 f"Direction: {direction}\n"
                 f"Price: ${format_price(price)}\n"
                 f"[OK] ZALT 12H: {_ctx_label(zalt12h)}\n"
-                f"[OK] Bias 4H: {_ctx_label(bias4h)}\n"
-                f"[OK] ST Context 30m: {_ctx_label(ctx30m)}\n"
+                f"[OK] ST Context 1H: {_ctx_label(ctx1h)}\n"
+                f"[OK] ST Context LT 1H non aligne: {_ctx_label(lt1h)}\n"
                 f"{rci_filter_line}\n"
                 + "\n".join(quality_lines) + "\n"
                 "[ATTENTE] Nouvelle zone ST Context 5m alignee"
@@ -3403,7 +3432,8 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             f"ctx30m={ctx30m}/{exp_ctx} fresh={ctx30m_fresh} ok={ctx30m_ok} "
             f"ctx5m={ctx5m}/{exp_ctx} fresh={ctx5m_fresh} ok={ctx5m_ok} "
             f"zalt12h={zalt12h}/{exp_ctx} fresh={zalt12h_fresh} ok={zalt12h_ok} "
-            f"bias4h={bias4h}/{exp_ctx} fresh={bias4h_fresh} ok={bias4h_ok} "
+            f"lt1h={lt1h}/{exp_ctx} fresh={lt1h_fresh} ok={lt1h_ok} "
+            f"rci1h={rci1h} fresh={rci1h_fresh} ok={rci1h_ok} "
             f"rci4h={rci4h} fresh={rci4h_fresh} ok={rci4h_ok} "
             f"ctx4h={ctx4h}/{exp_ctx} fresh={ctx4h_fresh} ok={ctx4h_ok} "
             f"rci12h={rci12h} fresh={rci12h_fresh} ok={rci12h_ok} "
@@ -3416,8 +3446,8 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             detail_lines = [
                 "[OK] Entree SWING",
                 f"[OK] ZALT 12H: {_ctx_label(zalt12h)}",
-                f"[OK] Bias 4H: {_ctx_label(bias4h)}",
-                f"[OK] ST Context 30m: {_ctx_label(ctx30m)}",
+                f"[OK] ST Context 1H: {_ctx_label(ctx1h)}",
+                f"[OK] ST Context LT 1H non aligne: {_ctx_label(lt1h)}",
                 rci_filter_line,
                 f"[TRIGGER] Nouvelle zone ST Context 5m: {_ctx_label(ctx5m)}",
                 *quality_lines,
@@ -3426,7 +3456,7 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
                 symbol,
                 'SWING',
                 direction,
-                'swing_zalt12h_ctx30m_rci4h_ctx5m',
+                'swing_zalt12h_ctx1h_rci1h_ctx5m',
                 event_key,
                 price,
                 exchange_name,

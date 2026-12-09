@@ -117,6 +117,7 @@ CONFIG = {
     'ENABLE_REVERSAL': False,
     'ENABLE_RCI_CONTEXT': False,
     'ENABLE_SCALP_RELAY': True,
+    'ENABLE_SCALP_FLASH': os.environ.get('ENABLE_SCALP_FLASH', '0') == '1',
 }
 
 # ============================================================================ #
@@ -3730,10 +3731,11 @@ def scalp_flash_3m_scheduler():
     time.sleep(20)
     while True:
         for symbol in sorted(SCALP_SYMBOLS):
-            try:
-                update_okx_rci_3m_for_scalp_flash(symbol)
-            except Exception as exc:
-                logger.error(f"[SCALP FLASH 3m] {symbol}: {exc}")
+            if CONFIG['ENABLE_SCALP_FLASH']:
+                try:
+                    update_okx_rci_3m_for_scalp_flash(symbol)
+                except Exception as exc:
+                    logger.error(f"[SCALP FLASH 3m] {symbol}: {exc}")
             try:
                 update_okx_zalt_3m_for_scalp(symbol)
             except Exception as exc:

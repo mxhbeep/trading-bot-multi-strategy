@@ -117,7 +117,6 @@ CONFIG = {
     'ENABLE_REVERSAL': False,
     'ENABLE_RCI_CONTEXT': False,
     'ENABLE_SCALP_RELAY': True,
-    'ENABLE_SCALP_FLASH': os.environ.get('ENABLE_SCALP_FLASH', '0') == '1',
 }
 
 # ============================================================================ #
@@ -3684,46 +3683,6 @@ def indicators_scheduler():
         time.sleep(max(60, wait))
 
 
-def update_okx_rci_5m_for_scalp(symbol):
-    """Calcule le RCI court sur la derniere bougie OKX 5m cloturee et le relaie."""
-    if symbol not in SCALP_SYMBOLS:
-        return
-    df = keep_confirmed_candles(fetch_ohlcv_okx(symbol, '5m', limit=100), 5)
-    rci_values = calc_rci_multi(df, lengths=(10, 30, 50))
-    if rci_values[10] is None:
-        logger.warning(f"[RCI OKX 5m] {symbol}: donnees insuffisantes")
-        return
-    direction, is_chop = classify_rci_zone(rci_values[30], rci_values[50])
-    price = float(df['close'].iloc[-1])
-    bias5m = calc_bias_okx(df, ema_len=21, sma_len=55)
-    with STATE_LOCK:
-        init_symbol_states(symbol)
-        m = MOMENTUM_STATE[symbol]
-        m['rci_5m_10'] = rci_values[10]
-        m['rci_5m_30'] = rci_values[30]
-        m['rci_5m_50'] = rci_values[50]
-        m['rci_5m_dir'] = direction
-        m['rci_5m_chop'] = is_chop
-        m['rci_5m_ts'] = time.time()
-        persist_runtime_state()
-    logger.info(f"[RCI OKX 5m] {symbol} 10={rci_values[10]} 30={rci_values[30]} 50={rci_values[50]}")
-    relay_rci_to_scalp(symbol, '5m', rci_values, direction, is_chop, False, price=price)
-    relay_bias_to_scalp(symbol, bias5m, '5m', price=price)
-
-
-def update_okx_rci_3m_for_scalp_flash(symbol):
-    """RCI court 3m sur la derniere bougie OKX confirmee."""
-    df = keep_confirmed_candles(fetch_ohlcv_okx(symbol, '3m', limit=100), 3)
-    rci_values = calc_rci_multi(df, lengths=(10,))
-    if rci_values[10] is None:
-        logger.warning(f"[RCI OKX 3m] {symbol}: donnees insuffisantes")
-        return
-    relay_rci_to_scalp(
-        symbol, '3m', rci_values, None, False, False,
-        price=float(df['close'].iloc[-1]),
-    )
-
-
 def update_okx_zalt_3m_for_scalp(symbol):
     if symbol not in SCALP_SYMBOLS or not CONFIG.get('ENABLE_SCALP_RELAY', False):
         return
@@ -3756,16 +3715,11 @@ def update_okx_zalt_3m_for_scalp(symbol):
         logger.warning(f"[RELAY OKX ZALT 3m] {symbol}: {exc}")
 
 
-def scalp_flash_3m_scheduler():
-    """Relais RCI 3m apres chaque cloture de bougie."""
+def scalp_zalt_3m_scheduler():
+    """Relais ZALT 3m apres chaque cloture de bougie."""
     time.sleep(20)
     while True:
         for symbol in sorted(SCALP_SYMBOLS):
-            if CONFIG['ENABLE_SCALP_FLASH']:
-                try:
-                    update_okx_rci_3m_for_scalp_flash(symbol)
-                except Exception as exc:
-                    logger.error(f"[SCALP FLASH 3m] {symbol}: {exc}")
             try:
                 update_okx_zalt_3m_for_scalp(symbol)
             except Exception as exc:
@@ -3778,12 +3732,14 @@ def scalp_flash_3m_scheduler():
 
 
 def update_okx_btc_scalp_15m(symbol):
-    """Calcule les confirmations Scalp 1H et le RCI 15m sur bougies cloturees."""
+    """Calcule le Bias 15m et le RCI 15m sur bougies cloturees."""
     if symbol not in SCALP_SYMBOLS:
         return
     df = keep_confirmed_candles(fetch_ohlcv_okx(symbol, '15m', limit=250), 15)
     if df is None:
         return
+    bias15m = calc_bias_okx(df, ema_len=21, sma_len=55)
+    relay_bias_to_scalp(symbol, bias15m, '15m', price=float(df['close'].iloc[-1]))
     rci = calc_rci_multi(df, lengths=(10, 30, 50))
     if rci[10] is not None:
         relay_rci_to_scalp(symbol, '15m', rci, None, False, False, price=float(df['close'].iloc[-1]))
@@ -3815,9 +3771,9 @@ def update_okx_btc_scalp_15m(symbol):
             logger.warning(f"[BTC SCALP 15m] {signal_type} relais: {exc}")
 
 
-def scalp_zalt_5m_scheduler():
-    """Met a jour les indicateurs Scalp juste apres chaque cloture 5m."""
-    logger.info("[OKX] Scheduler Scalp 5m demarre (ZALT + RCI)")
+def scalp_15m_scheduler():
+    """Met a jour le Bias et le RCI Scalp apres chaque cloture 15m."""
+    logger.info("[OKX] Scheduler Scalp 15m demarre (Bias + RCI)")
     time.sleep(20)
     last_btc_15m_bucket = None
     while True:
@@ -3832,17 +3788,10 @@ def scalp_zalt_5m_scheduler():
                 last_btc_15m_bucket = bucket
             except Exception as e:
                 logger.error(f"[BTC SCALP 15m] {e}")
-        for symbol in sorted(SCALP_SYMBOLS):
-            try:
-                update_okx_zalt_5m(symbol)
-                update_okx_rci_5m_for_scalp(symbol)
-            except Exception as e:
-                logger.error(f"[ZALT 5m] {symbol}: {e}")
-            time.sleep(0.3)
         now = datetime.now(timezone.utc)
-        minutes_to_next = 5 - (now.minute % 5)
-        next_5m = (now + timedelta(minutes=minutes_to_next)).replace(second=10, microsecond=0)
-        time.sleep(max(30, (next_5m - now).total_seconds()))
+        minutes_to_next = 15 - (now.minute % 15)
+        next_15m = (now + timedelta(minutes=minutes_to_next)).replace(second=10, microsecond=0)
+        time.sleep(max(30, (next_15m - now).total_seconds()))
 
 
 def startup():
@@ -3880,9 +3829,9 @@ def startup():
         indicators_thread = threading.Thread(target=indicators_scheduler, daemon=True)
         indicators_thread.start()
 
-        scalp_5m_thread = threading.Thread(target=scalp_zalt_5m_scheduler, daemon=True)
-        scalp_5m_thread.start()
-        threading.Thread(target=scalp_flash_3m_scheduler, daemon=True).start()
+        scalp_15m_thread = threading.Thread(target=scalp_15m_scheduler, daemon=True)
+        scalp_15m_thread.start()
+        threading.Thread(target=scalp_zalt_3m_scheduler, daemon=True).start()
 
         signal_watchdog_thread = threading.Thread(target=tv_signal_watchdog, daemon=True)
         signal_watchdog_thread.start()

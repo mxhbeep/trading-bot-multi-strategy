@@ -699,8 +699,8 @@ def send_start_notification():
         "SWING ENTREE: nouvelle zone CTX 5m; RCI 12H = qualite\n"
         "SWING A: ZALT 12H + CTX 1H + RCI 1H extreme + LT 1H non aligne; entree CTX 5m\n"
         "SWING B: Bias 12H + RCI 4H extreme + RCI 12H bon cote + CTX 30m; entree CTX 5m\n"
-        "PULSE PREP: Bias 1D + RCI 12H ou 1D extreme\n"
-        "PULSE ENTREE: CTX 30m/5m alignes; RCI 1D extreme ou CTX 4H = qualite\n"
+        "PULSE PREP: Bias 1D + CTX 1H alignes\n"
+        "PULSE ENTREE: CTX 5m aligne; RCI 1D extreme ou CTX 4H = qualite\n"
         "REVERSAL: en pause\n"
         "RAPPORTS INFO: ST Context 1H actif; Bias + RCI alignes en 12H et 1D\n"
         "RAPPORT INFO: listes ZALT 12H LONG / SHORT\n"
@@ -1324,7 +1324,7 @@ def process_webhook(data):
         # SWING A : ZALT 12H + CTX 1H + RCI 1H extreme; LT 1H non aligne.
         # SWING B : Bias 12H + RCI 4H extreme + RCI 12H bon cote + CTX 30m.
         # Entree sur nouvelle zone CTX 5m alignee.
-        # PULSE : PREP Bias 1D + RCI 12H ou 1D; entree CTX 30m/5m.
+        # PULSE : PREP Bias 1D + CTX 1H; entree CTX 5m.
         # REVERSAL : PREP CTX 1D + CTX 4H + RCI 4H/1D; entree sur nouveau CTX 1H.
         # RCI CONTEXT : PREP RCI 1D + CTX 4H + RCI 1H; entree sur nouveau CTX 1H.
         # ========================================================================
@@ -1376,9 +1376,9 @@ def process_webhook(data):
                 source=f"st_context_{tf}",
             )
 
-        # PULSE : PREP HTF, puis CTX 30m + CTX 5m.
+        # PULSE : PREP Bias 1D + CTX 1H, puis CTX 5m.
         if is_pulse_enabled() and is_pulse_symbol(symbol) and (
-            alert_type == 'st_context' and tf in ('5m', '30m', '4h', '12h')
+            alert_type == 'st_context' and tf in ('5m', '1h', '4h', '12h')
         ):
             evaluate_pulse_v3(
                 symbol,
@@ -3469,7 +3469,7 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
 
 
 def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, event_id=None, source='state_refresh'):
-    """PULSE: PREP Bias 1D + RCI 12H ou 1D extreme; entree CTX 30m/5m."""
+    """PULSE: PREP Bias 1D + CTX 1H; entree CTX 5m, qualite RCI 1D ou CTX 4H."""
     if not is_pulse_enabled() or not is_pulse_symbol(symbol):
         return False
     init_symbol_states(symbol)
@@ -3479,10 +3479,7 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
         pos = SCALP_POSITIONS.get(f"{symbol}_PULSE")
     if pos:
         exp = _trade_direction_to_ctx(pos.get('direction'))
-        position_valid = (
-            _bias_condition(m, '1d', exp)[2]
-            and (_rci_extreme_quality(m, '12h', exp)[2] or _rci_extreme_quality(m, '1d', exp)[2])
-        )
+        position_valid = _bias_condition(m, '1d', exp)[2] and _st_context_condition(m, '1h', exp)[2]
         _refresh_logical_position(symbol, 'PULSE', position_valid, 2 * 3600, 'confluence Pulse absente')
 
     directions = ['buy', 'sell']
@@ -3490,15 +3487,14 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
     state_changed = False
     for exp_ctx in directions:
         direction = 'LONG' if exp_ctx == 'buy' else 'SHORT'
-        ctx30m, ctx30m_fresh, ctx30m_ok = _st_context_condition(m, '30m', exp_ctx)
+        ctx1h, ctx1h_fresh, ctx1h_ok = _st_context_condition(m, '1h', exp_ctx)
         ctx5m, ctx5m_fresh, ctx5m_ok = _st_context_condition(m, '5m', exp_ctx)
         ctx4h, ctx4h_fresh, ctx4h_ok = _st_context_condition(m, '4h', exp_ctx)
         ctx12h, ctx12h_fresh, ctx12h_ok = _st_context_condition(m, '12h', exp_ctx)
         bias1d, bias1d_fresh, bias1d_ok = _bias_condition(m, '1d', exp_ctx)
-        rci12h, rci12h_fresh, rci12h_ok = _rci_extreme_quality(m, '12h', exp_ctx)
         rci1d, rci1d_fresh, rci1d_ok = _rci_extreme_quality(m, '1d', exp_ctx)
-        armed = bias1d_ok and (rci12h_ok or rci1d_ok)
-        entry_ok = armed and ctx30m_ok and ctx5m_ok
+        armed = bias1d_ok and ctx1h_ok
+        entry_ok = armed and ctx5m_ok
         pulse_quality_ok = bool(rci1d_ok or ctx4h_ok)
         pulse_quality_signature = '+'.join(
             name for name, enabled in (('rci1d', rci1d_ok), ('ctx4h', ctx4h_ok)) if enabled
@@ -3508,9 +3504,10 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             prep_dir = m.get('pulse_prep_dir')
             quality_dir = m.get('pulse_quality_dir')
             quality_signature = m.get('pulse_quality_signature')
-            if armed and prep_dir != exp_ctx:
+            if armed and (prep_dir != exp_ctx or m.get('pulse_prep_basis') != 'bias1d_ctx1h'):
                 m['pulse_prep_dir'] = exp_ctx
                 m['pulse_prep_ts'] = time.time()
+                m['pulse_prep_basis'] = 'bias1d_ctx1h'
                 state_changed = True
                 send_prep = not pulse_position_open
             else:
@@ -3533,6 +3530,7 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             if not armed and prep_dir == exp_ctx:
                 m['pulse_prep_dir'] = None
                 m['pulse_prep_ts'] = None
+                m['pulse_prep_basis'] = None
                 if m.get('pulse_quality_dir') == exp_ctx:
                     m['pulse_quality_dir'] = None
                     m['pulse_quality_signature'] = None
@@ -3553,9 +3551,9 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
                 f"Direction: {direction}\n"
                 f"Price: ${format_price(price)}\n"
                 f"[OK] Bias 1D: {_ctx_label(bias1d)}\n"
-                f"[OK] RCI court 12H ou 1D extreme favorable: {'12H ' + format(rci12h, '.1f') if rci12h_ok else '1D ' + format(rci1d, '.1f')}\n"
+                f"[OK] ST Context 1H: {_ctx_label(ctx1h)}"
                 f"{quality_text}\n"
-                "[ATTENTE] ST Context 30m/5m alignes"
+                "[ATTENTE] ST Context 5m aligne"
             )
             send_notification(
                 notification_title_from_message(prep_message), prep_message,
@@ -3575,9 +3573,9 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
                 f"Direction: {direction}\n"
                 f"Price: ${format_price(price)}\n"
                 f"[OK] Bias 1D: {_ctx_label(bias1d)}\n"
-                f"[OK] RCI court 12H ou 1D extreme favorable: {'12H ' + format(rci12h, '.1f') if rci12h_ok else '1D ' + format(rci1d, '.1f')}\n"
+                f"[OK] ST Context 1H: {_ctx_label(ctx1h)}\n"
                 + "\n".join(quality_lines) + "\n"
-                "[ATTENTE] ST Context 30m/5m alignes"
+                "[ATTENTE] ST Context 5m aligne"
             )
             send_notification(
                 notification_title_from_message(quality_message), quality_message,
@@ -3590,11 +3588,10 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
         (logger.info if VERBOSE_CHECKS or armed or entry_ok else logger.debug)(
             f"[PULSE CHECK] {symbol} source={source} dir={direction} "
             f"bias1d={bias1d}/{exp_ctx} fresh={bias1d_fresh} ok={bias1d_ok} "
-            f"ctx30m={ctx30m}/{ctx30m_ok} ctx30m_fresh={ctx30m_fresh} "
+            f"ctx1h={ctx1h}/{ctx1h_ok} ctx1h_fresh={ctx1h_fresh} "
             f"ctx5m={ctx5m}/{ctx5m_ok} ctx5m_fresh={ctx5m_fresh} "
             f"ctx4h={ctx4h}/{ctx4h_ok} ctx4h_fresh={ctx4h_fresh} "
             f"ctx12h={ctx12h}/{ctx12h_ok} ctx12h_fresh={ctx12h_fresh} "
-            f"rci12h={rci12h} fresh={rci12h_fresh} ok={rci12h_ok} "
             f"rci1d={rci1d} fresh={rci1d_fresh} ok={rci1d_ok} "
             f"armed={armed} entry={entry_ok}"
         )
@@ -3604,8 +3601,7 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             detail_lines = [
                 "[OK] Entree PULSE",
                 f"[OK] Bias 1D: {_ctx_label(bias1d)}",
-                f"[OK] RCI court 12H ou 1D extreme favorable: {'12H ' + format(rci12h, '.1f') if rci12h_ok else '1D ' + format(rci1d, '.1f')}",
-                f"[TRIGGER] ST Context 30m: {_ctx_label(ctx30m)}",
+                f"[TRIGGER] ST Context 1H: {_ctx_label(ctx1h)}",
                 f"[TRIGGER] ST Context 5m: {_ctx_label(ctx5m)}",
             ]
             if rci1d_ok:
@@ -3624,7 +3620,7 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
                 symbol,
                 'PULSE',
                 direction,
-                'pulse_bias1d_rci12h_or_1d_ctx30m_ctx5m',
+                'pulse_bias1d_ctx1h_ctx5m',
                 event_key,
                 price,
                 exchange_name,

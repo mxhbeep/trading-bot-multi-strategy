@@ -695,12 +695,11 @@ def send_start_notification():
         "DAILY B ENTREE: CTX 30m; RCI 1D / 12H = bonus qualite\n"
         "SWING: PREP ZALT 12H + CTX 30m + RCI 4H extreme; RCI 12H oppose bloque\n"
         "ZALT 12H: TradingView prioritaire; OKX reprend apres 18H sans webhook\n"
-        "SWING CONFIRMATION: Bias 4H, CTX 4H ou RCI 12H extreme favorable\n"
-        "SWING ENTREE: nouvelle zone CTX 5m; RCI 12H = qualite\n"
+        "SWING ENTREE: nouvelle zone CTX 5m; RCI 12H extreme = qualite pour B\n"
         "SWING A: ZALT 12H + CTX 1H + RCI 1H extreme + LT 1H non aligne; entree CTX 5m\n"
-        "SWING B: Bias 12H + RCI 4H extreme + RCI 12H bon cote + CTX 30m; entree CTX 5m\n"
-        "PULSE PREP: Bias 1D + CTX 1H alignes\n"
-        "PULSE ENTREE: CTX 5m aligne; RCI 1D extreme ou CTX 4H = qualite\n"
+        "SWING B: Bias 12H + ZALT 12H + RCI 4H extreme + CTX 30m; entree nouvelle zone CTX 5m; RCI 12H = qualite\n"
+        "PULSE PREP: Bias 1D + CTX 4H alignes\n"
+        "PULSE ENTREE: CTX 5m aligne; RCI 1D extreme = qualite\n"
         "REVERSAL: en pause\n"
         "RAPPORTS INFO: ST Context 1H actif; Bias + RCI alignes en 12H et 1D\n"
         "RAPPORT INFO: listes ZALT 12H LONG / SHORT\n"
@@ -1322,9 +1321,9 @@ def process_webhook(data):
         # DAILY B : PREP ZALT 2D + CTX 4H, puis entree CTX 30m.
         # RCI 1D / 12H : bonus qualite non bloquants.
         # SWING A : ZALT 12H + CTX 1H + RCI 1H extreme; LT 1H non aligne.
-        # SWING B : Bias 12H + RCI 4H extreme + RCI 12H bon cote + CTX 30m.
+        # SWING B : Bias 12H + ZALT 12H + RCI 4H extreme + CTX 30m.
         # Entree sur nouvelle zone CTX 5m alignee.
-        # PULSE : PREP Bias 1D + CTX 1H; entree CTX 5m.
+        # PULSE : PREP Bias 1D + CTX 4H; entree CTX 5m.
         # REVERSAL : PREP CTX 1D + CTX 4H + RCI 4H/1D; entree sur nouveau CTX 1H.
         # RCI CONTEXT : PREP RCI 1D + CTX 4H + RCI 1H; entree sur nouveau CTX 1H.
         # ========================================================================
@@ -1376,9 +1375,9 @@ def process_webhook(data):
                 source=f"st_context_{tf}",
             )
 
-        # PULSE : PREP Bias 1D + CTX 1H, puis CTX 5m.
+        # PULSE : PREP Bias 1D + CTX 4H, puis CTX 5m.
         if is_pulse_enabled() and is_pulse_symbol(symbol) and (
-            alert_type == 'st_context' and tf in ('5m', '1h', '4h', '12h')
+            alert_type == 'st_context' and tf in ('5m', '4h', '12h')
         ):
             evaluate_pulse_v3(
                 symbol,
@@ -3191,7 +3190,7 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
     def aligned(exp):
         return (
             _bias_condition(m, '12h', exp)[2]
-            and _swing_rci_12h_side_ok(m, exp)
+            and _zalt_condition(m, '12h', exp)[2]
             and _rci_extreme_quality(m, '4h', exp)[2]
             and _st_context_condition(m, '30m', exp)[2]
         )
@@ -3204,32 +3203,33 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
         return False
     ready_dir = next((exp for exp in ('buy', 'sell') if aligned(exp)), None)
     rci12h, _, rci12h_quality = _rci_extreme_quality(m, '12h', ready_dir) if ready_dir else (None, False, False)
-    zalt12h_quality = _zalt_condition(m, '12h', ready_dir)[2] if ready_dir else False
-    quality = bool(rci12h_quality or zalt12h_quality)
-    quality_signature = (rci12h_quality, zalt12h_quality) if ready_dir else None
+    quality = bool(rci12h_quality)
+    quality_signature = (rci12h_quality,) if ready_dir else None
     with STATE_LOCK:
         previous_dir = m.get('swing_b_v2_prep_dir')
+        previous_basis = m.get('swing_b_prep_basis')
         previous_quality_dir = m.get('swing_b_v2_quality_dir')
         previous_quality_signature = m.get('swing_b_v2_quality_signature')
-        if ready_dir != previous_dir:
+        prep_changed = ready_dir != previous_dir or (ready_dir and previous_basis != 'bias12h_zalt12h_rci4h_ctx30m')
+        if prep_changed:
             m['swing_b_v2_prep_dir'] = ready_dir
             m['swing_b_v2_prep_ts'] = time.time() if ready_dir else None
+            m['swing_b_prep_basis'] = 'bias12h_zalt12h_rci4h_ctx30m' if ready_dir else None
         quality_dir = ready_dir if quality else None
         if quality_dir != previous_quality_dir:
             m['swing_b_v2_quality_dir'] = quality_dir
         m['swing_b_v2_quality_signature'] = quality_signature
-    if ready_dir != previous_dir or quality_dir != previous_quality_dir or quality_signature != previous_quality_signature:
+    if prep_changed or quality_dir != previous_quality_dir or quality_signature != previous_quality_signature:
         persist_runtime_state()
-    if ready_dir and ready_dir != previous_dir:
+    if ready_dir and prep_changed:
         direction = 'LONG' if ready_dir == 'buy' else 'SHORT'
         prep_message = (
             f"<b>[PREP SWING B{' - QUALITE' if quality else ''}]</b> {symbol}\n"
             "--------------------\n"
             f"Direction: {direction}\n"
             f"Price: ${format_price(price)}\n"
-            "[OK] Bias 12H, RCI 4H extreme, RCI 12H du bon cote de zero, ST Context 30m\n"
+            "[OK] Bias 12H + ZALT 12H + RCI 4H extreme + ST Context 30m alignes\n"
             + (f"[QUALITE] RCI court 12H extreme favorable: {rci12h:.1f}\n" if rci12h_quality else "")
-            + ("[QUALITE] ZALT 12H aligne\n" if zalt12h_quality else "")
             +
             "[ATTENTE] Prochaine nouvelle zone ST Context 5m alignee"
         )
@@ -3245,7 +3245,6 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
             "--------------------\n"
             f"Direction: {direction}\n"
             + (f"[QUALITE] RCI court 12H extreme favorable: {rci12h:.1f}\n" if rci12h_quality else "")
-            + ("[QUALITE] ZALT 12H aligne\n" if zalt12h_quality else "")
             +
             "[ATTENTE] Prochaine nouvelle zone ST Context 5m alignee"
         )
@@ -3255,19 +3254,17 @@ def _evaluate_swing_b(symbol, price, exchange_name, event_id, new_zone):
             telegram_channel='telegram_alerts',
         )
     exp = m.get('st_context_5m')
-    if not new_zone or ready_dir != previous_dir or exp != ready_dir or not _st_context_condition(m, '5m', exp)[2]:
+    if not new_zone or prep_changed or exp != ready_dir or not _st_context_condition(m, '5m', exp)[2]:
         return False
     direction = 'LONG' if exp == 'buy' else 'SHORT'
     details = [
-        '[OK] Bias 12H, RCI 4H extreme, RCI 12H du bon cote de zero, ST Context 30m',
+        '[OK] Bias 12H + ZALT 12H + RCI 4H extreme + ST Context 30m alignes',
         '[TRIGGER] Nouvelle zone ST Context 5m alignee',
     ]
     if rci12h_quality:
         details.append(f'[QUALITE] RCI court 12H extreme favorable: {rci12h:.1f}')
-    if zalt12h_quality:
-        details.append('[QUALITE] ZALT 12H aligne')
     return _open_strategy_entry(
-        symbol, strategy, direction, 'swing_bias12h_rci4h_ctx30m_ctx5m',
+        symbol, strategy, direction, 'swing_bias12h_zalt12h_rci4h_ctx30m_ctx5m',
         event_id, price, exchange_name,
         details,
         cooldown=14400,
@@ -3469,7 +3466,7 @@ def _evaluate_swing_a(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
 
 
 def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, event_id=None, source='state_refresh'):
-    """PULSE: PREP Bias 1D + CTX 1H; entree CTX 5m, qualite RCI 1D ou CTX 4H."""
+    """PULSE: PREP Bias 1D + CTX 4H; entree CTX 5m, qualite RCI 1D."""
     if not is_pulse_enabled() or not is_pulse_symbol(symbol):
         return False
     init_symbol_states(symbol)
@@ -3479,7 +3476,7 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
         pos = SCALP_POSITIONS.get(f"{symbol}_PULSE")
     if pos:
         exp = _trade_direction_to_ctx(pos.get('direction'))
-        position_valid = _bias_condition(m, '1d', exp)[2] and _st_context_condition(m, '1h', exp)[2]
+        position_valid = _bias_condition(m, '1d', exp)[2] and _st_context_condition(m, '4h', exp)[2]
         _refresh_logical_position(symbol, 'PULSE', position_valid, 2 * 3600, 'confluence Pulse absente')
 
     directions = ['buy', 'sell']
@@ -3487,27 +3484,24 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
     state_changed = False
     for exp_ctx in directions:
         direction = 'LONG' if exp_ctx == 'buy' else 'SHORT'
-        ctx1h, ctx1h_fresh, ctx1h_ok = _st_context_condition(m, '1h', exp_ctx)
         ctx5m, ctx5m_fresh, ctx5m_ok = _st_context_condition(m, '5m', exp_ctx)
         ctx4h, ctx4h_fresh, ctx4h_ok = _st_context_condition(m, '4h', exp_ctx)
         ctx12h, ctx12h_fresh, ctx12h_ok = _st_context_condition(m, '12h', exp_ctx)
         bias1d, bias1d_fresh, bias1d_ok = _bias_condition(m, '1d', exp_ctx)
         rci1d, rci1d_fresh, rci1d_ok = _rci_extreme_quality(m, '1d', exp_ctx)
-        armed = bias1d_ok and ctx1h_ok
+        armed = bias1d_ok and ctx4h_ok
         entry_ok = armed and ctx5m_ok
-        pulse_quality_ok = bool(rci1d_ok or ctx4h_ok)
-        pulse_quality_signature = '+'.join(
-            name for name, enabled in (('rci1d', rci1d_ok), ('ctx4h', ctx4h_ok)) if enabled
-        )
+        pulse_quality_ok = bool(rci1d_ok)
+        pulse_quality_signature = 'rci1d' if rci1d_ok else ''
         with STATE_LOCK:
             pulse_position_open = bool(SCALP_POSITIONS.get(f"{symbol}_PULSE"))
             prep_dir = m.get('pulse_prep_dir')
             quality_dir = m.get('pulse_quality_dir')
             quality_signature = m.get('pulse_quality_signature')
-            if armed and (prep_dir != exp_ctx or m.get('pulse_prep_basis') != 'bias1d_ctx1h'):
+            if armed and (prep_dir != exp_ctx or m.get('pulse_prep_basis') != 'bias1d_ctx4h'):
                 m['pulse_prep_dir'] = exp_ctx
                 m['pulse_prep_ts'] = time.time()
-                m['pulse_prep_basis'] = 'bias1d_ctx1h'
+                m['pulse_prep_basis'] = 'bias1d_ctx4h'
                 state_changed = True
                 send_prep = not pulse_position_open
             else:
@@ -3542,8 +3536,6 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             quality_lines = []
             if rci1d_ok:
                 quality_lines.append(f"[QUALITE] RCI court 1D extreme favorable: {rci1d:.1f}")
-            if ctx4h_ok:
-                quality_lines.append(f"[QUALITE] ST Context 4H aligne: {_ctx_label(ctx4h)}")
             quality_text = ("\n" + "\n".join(quality_lines)) if quality_lines else ""
             prep_message = (
                 f"<b>[PREP PULSE{prep_level}]</b> {symbol}\n"
@@ -3551,7 +3543,7 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
                 f"Direction: {direction}\n"
                 f"Price: ${format_price(price)}\n"
                 f"[OK] Bias 1D: {_ctx_label(bias1d)}\n"
-                f"[OK] ST Context 1H: {_ctx_label(ctx1h)}"
+                f"[OK] ST Context 4H: {_ctx_label(ctx4h)}"
                 f"{quality_text}\n"
                 "[ATTENTE] ST Context 5m aligne"
             )
@@ -3565,15 +3557,13 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             quality_lines = []
             if rci1d_ok:
                 quality_lines.append(f"[QUALITE] RCI court 1D extreme favorable: {rci1d:.1f}")
-            if ctx4h_ok:
-                quality_lines.append(f"[QUALITE] ST Context 4H aligne: {_ctx_label(ctx4h)}")
             quality_message = (
                 f"<b>[QUALITE PULSE]</b> {symbol}\n"
                 "--------------------\n"
                 f"Direction: {direction}\n"
                 f"Price: ${format_price(price)}\n"
                 f"[OK] Bias 1D: {_ctx_label(bias1d)}\n"
-                f"[OK] ST Context 1H: {_ctx_label(ctx1h)}\n"
+                f"[OK] ST Context 4H: {_ctx_label(ctx4h)}\n"
                 + "\n".join(quality_lines) + "\n"
                 "[ATTENTE] ST Context 5m aligne"
             )
@@ -3583,12 +3573,11 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
                 telegram_channel='telegram_alerts',
             )
             logger.info(
-                f"[QUALITE PULSE] {symbol} {direction} rci1d={rci1d_ok} ctx4h={ctx4h_ok}"
+                f"[QUALITE PULSE] {symbol} {direction} rci1d={rci1d_ok}"
             )
         (logger.info if VERBOSE_CHECKS or armed or entry_ok else logger.debug)(
             f"[PULSE CHECK] {symbol} source={source} dir={direction} "
             f"bias1d={bias1d}/{exp_ctx} fresh={bias1d_fresh} ok={bias1d_ok} "
-            f"ctx1h={ctx1h}/{ctx1h_ok} ctx1h_fresh={ctx1h_fresh} "
             f"ctx5m={ctx5m}/{ctx5m_ok} ctx5m_fresh={ctx5m_fresh} "
             f"ctx4h={ctx4h}/{ctx4h_ok} ctx4h_fresh={ctx4h_fresh} "
             f"ctx12h={ctx12h}/{ctx12h_ok} ctx12h_fresh={ctx12h_fresh} "
@@ -3601,15 +3590,11 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
             detail_lines = [
                 "[OK] Entree PULSE",
                 f"[OK] Bias 1D: {_ctx_label(bias1d)}",
-                f"[TRIGGER] ST Context 1H: {_ctx_label(ctx1h)}",
+                f"[OK] ST Context 4H: {_ctx_label(ctx4h)}",
                 f"[TRIGGER] ST Context 5m: {_ctx_label(ctx5m)}",
             ]
             if rci1d_ok:
                 detail_lines.append(f"[QUALITE] RCI court 1D extreme favorable: {rci1d:.1f}")
-            if ctx4h_ok:
-                detail_lines.append(f"[QUALITE] ST Context 4H aligne: {_ctx_label(ctx4h)}")
-            elif ctx4h_fresh and ctx4h in ('buy', 'sell'):
-                detail_lines.append(f"[AVERTISSEMENT NON BLOQUANT] ST Context 4H: {_ctx_label(ctx4h)} oppose")
             if ctx12h_ok:
                 detail_lines.append(f"[FORTE CONFLUENCE] ST Context 12H: {_ctx_label(ctx12h)}")
             elif ctx12h_fresh and ctx12h in ('buy', 'sell'):
@@ -3620,7 +3605,7 @@ def evaluate_pulse_v3(symbol, trigger_dir=None, price=0.0, exchange_name=None, e
                 symbol,
                 'PULSE',
                 direction,
-                'pulse_bias1d_ctx1h_ctx5m',
+                'pulse_bias1d_ctx4h_ctx5m',
                 event_key,
                 price,
                 exchange_name,
